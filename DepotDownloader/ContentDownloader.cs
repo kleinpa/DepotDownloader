@@ -6,6 +6,7 @@ using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Frozen;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -31,6 +32,7 @@ namespace DepotDownloader
 
         private static Steam3Session steam3;
         private static CDNClientPool cdnPool;
+        private static ManifestRunResult manifestRunResult;
 
         private const string DEFAULT_DOWNLOAD_DIR = "depots";
         private const string CONFIG_DIR = ".DepotDownloader";
@@ -179,6 +181,12 @@ namespace DepotDownloader
             return section_kv;
         }
 
+        static uint? TryGetSteam3AppBuildNumber(uint appId, string branch)
+        {
+            var buildid = GetSteam3AppSection(appId, EAppInfoSection.Depots)?["branches"][branch]["buildid"];
+            return buildid != null && uint.TryParse(buildid.Value, CultureInfo.InvariantCulture, out var parsed) ? parsed : null;
+        }
+
         static uint GetSteam3AppBuildNumber(uint appId, string branch)
         {
             if (appId == INVALID_APP_ID)
@@ -278,6 +286,12 @@ namespace DepotDownloader
             // Got the password, request private depot section
             // TODO: We're probably repeating this request for every depot?
             var privateDepotSection = await steam3.GetPrivateBetaDepotSection(appId, branch);
+
+            if (manifestRunResult is { BuildId: null } && manifestRunResult.AppId == appId &&
+                uint.TryParse(privateDepotSection["branches"][branch]["buildid"].Value, CultureInfo.InvariantCulture, out var privateBuildId))
+            {
+                manifestRunResult.BuildId = privateBuildId;
+            }
 
             // Now repeat the same code to get the manifest gid from depot section
             depotChild = privateDepotSection[depotId.ToString()];
@@ -453,6 +467,7 @@ namespace DepotDownloader
 
         public static async Task DownloadAppAsync(uint appId, List<(uint depotId, ulong manifestId)> depotManifestIds, string branch, string os, string arch, string language, bool lv, bool isUgc)
         {
+            manifestRunResult = !string.IsNullOrEmpty(Config.ManifestJson) ? new ManifestRunResult(appId, branch) : null;
             cdnPool = new CDNClientPool(steam3, appId);
 
             // Load our configuration data containing the depots currently installed
@@ -484,9 +499,19 @@ namespace DepotDownloader
             }
 
             var hasSpecificDepots = depotManifestIds.Count > 0;
+            var hasExplicitManifests = depotManifestIds.Any(x => x.manifestId != INVALID_MANIFEST_ID);
             var depotIdsFound = new List<uint>();
             var depotIdsExpected = depotManifestIds.Select(x => x.depotId).ToList();
             var depots = GetSteam3AppSection(appId, EAppInfoSection.Depots);
+
+            if (manifestRunResult != null)
+            {
+                manifestRunResult.AppName = GetAppName(appId);
+                if (!isUgc && !hasExplicitManifests)
+                {
+                    manifestRunResult.BuildId = TryGetSteam3AppBuildNumber(appId, branch);
+                }
+            }
 
             if (isUgc)
             {
@@ -528,7 +553,10 @@ namespace DepotDownloader
                                 {
                                     var oslist = depotConfig["oslist"].Value.Split(',');
                                     if (Array.IndexOf(oslist, os ?? Util.GetSteamOS()) == -1)
+                                    {
+                                        manifestRunResult?.SkippedDepots.Add((id, "osFilter"));
                                         continue;
+                                    }
                                 }
 
                                 if (!Config.DownloadAllArchs &&
@@ -537,7 +565,10 @@ namespace DepotDownloader
                                 {
                                     var depotArch = depotConfig["osarch"].Value;
                                     if (depotArch != (arch ?? Util.GetSteamArch()))
+                                    {
+                                        manifestRunResult?.SkippedDepots.Add((id, "archFilter"));
                                         continue;
+                                    }
                                 }
 
                                 if (!Config.DownloadAllLanguages &&
@@ -546,13 +577,19 @@ namespace DepotDownloader
                                 {
                                     var depotLang = depotConfig["language"].Value;
                                     if (depotLang != (language ?? "english"))
+                                    {
+                                        manifestRunResult?.SkippedDepots.Add((id, "languageFilter"));
                                         continue;
+                                    }
                                 }
 
                                 if (!lv &&
                                     depotConfig["lowviolence"] != KeyValue.Invalid &&
                                     depotConfig["lowviolence"].AsBoolean())
+                                {
+                                    manifestRunResult?.SkippedDepots.Add((id, "lowViolenceFilter"));
                                     continue;
+                                }
                             }
                         }
 
@@ -597,6 +634,9 @@ namespace DepotDownloader
                 Console.WriteLine("App {0} was not completely downloaded.", appId);
                 throw;
             }
+
+            manifestRunResult?.WriteToFile(Config.ManifestJson);
+            manifestRunResult = null;
         }
 
         static async Task<DepotDownloadInfo> GetDepotInfo(uint depotId, uint appId, ulong manifestId, string branch)
@@ -609,6 +649,7 @@ namespace DepotDownloader
             if (!await AccountHasAccess(appId, depotId))
             {
                 Console.WriteLine("Depot {0} is not available from this account.", depotId);
+                manifestRunResult?.SkippedDepots.Add((depotId, "noAccess"));
 
                 return null;
             }
@@ -626,6 +667,7 @@ namespace DepotDownloader
                 if (manifestId == INVALID_MANIFEST_ID)
                 {
                     Console.WriteLine("Depot {0} missing public subsection or manifest section.", depotId);
+                    manifestRunResult?.SkippedDepots.Add((depotId, "noManifest"));
                     return null;
                 }
             }
@@ -634,6 +676,7 @@ namespace DepotDownloader
             if (!steam3.DepotKeys.TryGetValue(depotId, out var depotKey))
             {
                 Console.WriteLine("No valid depot key for {0}, unable to download.", depotId);
+                manifestRunResult?.SkippedDepots.Add((depotId, "noDepotKey"));
                 return null;
             }
 
@@ -905,6 +948,7 @@ namespace DepotDownloader
             }
 
             Console.WriteLine("Manifest {0} ({1})", depot.ManifestId, newManifest.CreationTime);
+            manifestRunResult?.Depots.Add((depot.DepotId, depot.AppId, depot.Branch, depot.ManifestId, newManifest));
 
             if (Config.DownloadManifestOnly)
             {
