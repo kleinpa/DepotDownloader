@@ -32,7 +32,7 @@ namespace DepotDownloader
         public ConcurrentDictionary<(uint, string), TaskCompletionSource<SteamContent.CDNAuthToken>> CDNAuthTokens { get; } = [];
         public Dictionary<uint, SteamApps.PICSProductInfoCallback.PICSProductInfo> AppInfo { get; } = [];
         public Dictionary<uint, SteamApps.PICSProductInfoCallback.PICSProductInfo> PackageInfo { get; } = [];
-        public Dictionary<string, byte[]> AppBetaPasswords { get; } = [];
+        public Dictionary<string, byte[]> AppBetaPasswords { get; } = new(StringComparer.OrdinalIgnoreCase);
 
         public SteamClient steamClient;
         public SteamUser steamUser;
