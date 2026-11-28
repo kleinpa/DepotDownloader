@@ -1,0 +1,66 @@
+name: Fork Linux CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*', 'DepotDownloader_*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-x64:
+    name: NativeAOT linux-x64
+    if: github.repository != 'SteamRE/DepotDownloader'
+    runs-on: ubuntu-latest
+    container: mcr.microsoft.com/dotnet-buildtools/prereqs:azurelinux-3.0-net10.0-cross-amd64
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: 1
+      DOTNET_SYSTEM_GLOBALIZATION_INVARIANT: 1
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+
+      - name: Publish linux-x64
+        run: dotnet publish DepotDownloader/DepotDownloader.csproj -c Release -r linux-x64 -p:PublishAot=true -p:SysRoot=/crossrootfs/x64 -p:LinkerFlavor=lld -p:ObjCopyName=llvm-objcopy -o selfcontained-linux-x64
+
+      - name: Upload linux-x64
+        uses: actions/upload-artifact@v7
+        with:
+          name: DepotDownloader-linux-x64
+          path: selfcontained-linux-x64
+          if-no-files-found: error
+
+  release:
+    if: github.repository != 'SteamRE/DepotDownloader' && startsWith(github.ref, 'refs/tags/')
+    needs: linux-x64
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: DepotDownloader-linux-x64
+          path: artifacts/DepotDownloader-linux-x64
+
+      - name: Package release archives
+        run: |
+          set -eux
+          mkdir release
+          chmod +x artifacts/DepotDownloader-linux-x64/DepotDownloader
+          tar -C artifacts/DepotDownloader-linux-x64 -czf release/DepotDownloader-linux-x64.tar.gz DepotDownloader LICENSE
+          zip -9j release/DepotDownloader-linux-x64.zip artifacts/DepotDownloader-linux-x64/*
+          (cd release && sha256sum DepotDownloader-linux-x64.tar.gz DepotDownloader-linux-x64.zip > SHA256SUMS)
+
+      - name: Release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: release/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
