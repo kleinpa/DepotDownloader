@@ -334,6 +334,39 @@ namespace DepotDownloader
             return info["name"].AsString();
         }
 
+        static async Task<string> ValidateAppBranchAsync(uint appId, KeyValue depots, string branch)
+        {
+            if (string.Equals(branch, DEFAULT_BRANCH, StringComparison.OrdinalIgnoreCase))
+                return DEFAULT_BRANCH;
+
+            var branchNode = depots?["branches"][branch] ?? KeyValue.Invalid;
+            if (branchNode != KeyValue.Invalid && !branchNode["pwdrequired"].AsBoolean())
+                return branchNode.Name;
+
+            if (string.IsNullOrEmpty(Config.BetaPassword))
+            {
+                var message = branchNode != KeyValue.Invalid
+                    ? $"Branch \"{branch}\" for app {appId} requires -branchpassword."
+                    : depots != null && depots["privatebranches"].AsBoolean()
+                        ? $"Branch \"{branch}\" was not found for app {appId} (either it does not exist or it requires -branchpassword)."
+                        : $"Branch \"{branch}\" does not exist for app {appId}.";
+                throw new ContentDownloaderException(message);
+            }
+
+            if (!steam3.AppBetaPasswords.Keys.Any(k => string.Equals(k, branch, StringComparison.OrdinalIgnoreCase)))
+            {
+                await steam3.CheckAppBetaPassword(appId, Config.BetaPassword);
+            }
+
+            var matchedBranch = steam3.AppBetaPasswords.Keys.FirstOrDefault(k => string.Equals(k, branch, StringComparison.OrdinalIgnoreCase));
+            if (matchedBranch == null)
+            {
+                throw new ContentDownloaderException($"Password was invalid for branch \"{branch}\" (or the branch does not exist).");
+            }
+
+            return matchedBranch;
+        }
+
         public static bool InitializeSteam3(string username, string password)
         {
             string loginToken = null;
@@ -545,6 +578,7 @@ namespace DepotDownloader
             else
             {
                 Console.WriteLine("Using app branch: '{0}'.", branch);
+                branch = await ValidateAppBranchAsync(appId, depots, branch);
 
                 if (depots != null)
                 {
