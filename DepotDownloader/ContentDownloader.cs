@@ -321,6 +321,36 @@ namespace DepotDownloader
             return info["name"].AsString();
         }
 
+        static async Task ValidateAppBranchAsync(uint appId, KeyValue depots, string branch)
+        {
+            if (string.Equals(branch, DEFAULT_BRANCH, StringComparison.OrdinalIgnoreCase))
+                return;
+
+            var branchNode = depots?["branches"][branch] ?? KeyValue.Invalid;
+            if (branchNode != KeyValue.Invalid && !branchNode["pwdrequired"].AsBoolean())
+                return;
+
+            if (string.IsNullOrEmpty(Config.BetaPassword))
+            {
+                var message = branchNode != KeyValue.Invalid
+                    ? $"Error: Branch \"{branch}\" for app {appId} requires -branchpassword."
+                    : depots != null && depots["privatebranches"].AsBoolean()
+                        ? $"Error: Branch \"{branch}\" was not found for app {appId} (either it does not exist or it requires -branchpassword)."
+                        : $"Error: Branch \"{branch}\" does not exist for app {appId}.";
+                throw new ContentDownloaderException(message);
+            }
+
+            if (!steam3.AppBetaPasswords.ContainsKey(branch))
+            {
+                await steam3.CheckAppBetaPassword(appId, Config.BetaPassword);
+            }
+
+            if (!steam3.AppBetaPasswords.ContainsKey(branch))
+            {
+                throw new ContentDownloaderException($"Error: Password was invalid for branch \"{branch}\" (or the branch does not exist).");
+            }
+        }
+
         public static bool InitializeSteam3(string username, string password)
         {
             string loginToken = null;
@@ -527,6 +557,7 @@ namespace DepotDownloader
             else
             {
                 Console.WriteLine("Using app branch: '{0}'.", branch);
+                await ValidateAppBranchAsync(appId, depots, branch);
 
                 if (depots != null)
                 {
