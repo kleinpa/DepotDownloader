@@ -86,6 +86,32 @@ namespace DepotDownloader
 
             ContentDownloader.Config.DownloadManifestOnly = HasParameter(args, "-manifest-only");
 
+            if (HasParameter(args, "-manifest-json"))
+            {
+                ContentDownloader.Config.ManifestJson = GetParameter<string>(args, "-manifest-json");
+                if (string.IsNullOrWhiteSpace(ContentDownloader.Config.ManifestJson) || ContentDownloader.Config.ManifestJson.StartsWith('-'))
+                {
+                    Console.WriteLine("Error: -manifest-json requires a file path.");
+                    return 1;
+                }
+
+                var incompatibleFlag =
+                    ContentDownloader.Config.DownloadManifestOnly ? "-manifest-only" :
+                    HasParameter(args, "-dir") ? "-dir" :
+                    HasParameter(args, "-filelist") ? "-filelist" :
+                    (HasParameter(args, "-validate") || HasParameter(args, "-verify-all") || HasParameter(args, "-verify_all")) ? "-validate" :
+                    HasParameter(args, "-max-downloads") ? "-max-downloads" :
+                    HasParameter(args, "-pubfile") ? "-pubfile" :
+                    HasParameter(args, "-ugc") ? "-ugc" :
+                    (string)null;
+
+                if (incompatibleFlag != null)
+                {
+                    Console.WriteLine($"Error: Cannot specify {incompatibleFlag} when -manifest-json is specified.");
+                    return 1;
+                }
+            }
+
             var cellId = GetParameter(args, "-cellid", -1);
             if (cellId == -1)
             {
@@ -515,6 +541,7 @@ namespace DepotDownloader
             Console.WriteLine();
             Console.WriteLine("  -validate                - include checksum verification of files already downloaded");
             Console.WriteLine("  -manifest-only           - downloads a human readable manifest for any depots that would be downloaded.");
+            Console.WriteLine("  -manifest-json <file>    - downloads manifest metadata as JSON to the specified file without downloading depot files.");
             Console.WriteLine("  -cellid <#>              - the overridden CellID of the content server to download from.");
             Console.WriteLine("  -max-downloads <#>       - maximum number of chunks to download concurrently. (default: 8).");
             Console.WriteLine("  -loginid <#>             - a unique 32-bit integer Steam LogonID in decimal, required if running multiple instances of DepotDownloader concurrently.");

@@ -6,6 +6,7 @@ using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Frozen;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -31,6 +32,7 @@ namespace DepotDownloader
 
         private static Steam3Session steam3;
         private static CDNClientPool cdnPool;
+        private static ManifestRunResult manifestRunResult;
 
         private const string DEFAULT_DOWNLOAD_DIR = "depots";
         private const string CONFIG_DIR = ".DepotDownloader";
@@ -179,6 +181,26 @@ namespace DepotDownloader
             return section_kv;
         }
 
+        static void PopulateManifestBranchMetadata(KeyValue depots, string branch)
+        {
+            var node = depots?["branches"][branch];
+            if (node == null || node == KeyValue.Invalid)
+                return;
+
+            if (manifestRunResult.BuildId == null &&
+                uint.TryParse(node["buildid"].Value, CultureInfo.InvariantCulture, out var buildId))
+            {
+                manifestRunResult.BuildId = buildId;
+            }
+
+            if (manifestRunResult.TimeUpdated == null &&
+                long.TryParse(node["timeupdated"].Value, CultureInfo.InvariantCulture, out var timeUpdated) &&
+                timeUpdated > 0)
+            {
+                manifestRunResult.TimeUpdated = DateTimeOffset.FromUnixTimeSeconds(timeUpdated);
+            }
+        }
+
         static uint GetSteam3AppBuildNumber(uint appId, string branch)
         {
             if (appId == INVALID_APP_ID)
@@ -279,6 +301,11 @@ namespace DepotDownloader
             // TODO: We're probably repeating this request for every depot?
             var privateDepotSection = await steam3.GetPrivateBetaDepotSection(appId, branch);
 
+            if (manifestRunResult != null && manifestRunResult.AppId == appId)
+            {
+                PopulateManifestBranchMetadata(privateDepotSection, branch);
+            }
+
             // Now repeat the same code to get the manifest gid from depot section
             depotChild = privateDepotSection[depotId.ToString()];
 
@@ -340,6 +367,8 @@ namespace DepotDownloader
 
         public static void ShutdownSteam3()
         {
+            manifestRunResult = null;
+
             if (steam3 == null)
                 return;
 
@@ -453,17 +482,21 @@ namespace DepotDownloader
 
         public static async Task DownloadAppAsync(uint appId, List<(uint depotId, ulong manifestId)> depotManifestIds, string branch, string os, string arch, string language, bool lv, bool isUgc)
         {
+            manifestRunResult = !string.IsNullOrEmpty(Config.ManifestJson) ? new ManifestRunResult(appId, branch) : null;
             cdnPool = new CDNClientPool(steam3, appId);
 
-            // Load our configuration data containing the depots currently installed
-            var configPath = Config.InstallDirectory;
-            if (string.IsNullOrWhiteSpace(configPath))
+            if (manifestRunResult == null)
             {
-                configPath = DEFAULT_DOWNLOAD_DIR;
-            }
+                // Load our configuration data containing the depots currently installed
+                var configPath = Config.InstallDirectory;
+                if (string.IsNullOrWhiteSpace(configPath))
+                {
+                    configPath = DEFAULT_DOWNLOAD_DIR;
+                }
 
-            Directory.CreateDirectory(Path.Combine(configPath, CONFIG_DIR));
-            DepotConfigStore.LoadFromFile(Path.Combine(configPath, CONFIG_DIR, "depot.config"));
+                Directory.CreateDirectory(Path.Combine(configPath, CONFIG_DIR));
+                DepotConfigStore.LoadFromFile(Path.Combine(configPath, CONFIG_DIR, "depot.config"));
+            }
 
             await steam3?.RequestAppInfo(appId);
 
@@ -484,9 +517,19 @@ namespace DepotDownloader
             }
 
             var hasSpecificDepots = depotManifestIds.Count > 0;
+            var hasExplicitManifests = depotManifestIds.Any(x => x.manifestId != INVALID_MANIFEST_ID);
             var depotIdsFound = new List<uint>();
             var depotIdsExpected = depotManifestIds.Select(x => x.depotId).ToList();
             var depots = GetSteam3AppSection(appId, EAppInfoSection.Depots);
+
+            if (manifestRunResult != null)
+            {
+                manifestRunResult.AppName = GetAppName(appId);
+                if (!isUgc && !hasExplicitManifests)
+                {
+                    PopulateManifestBranchMetadata(depots, branch);
+                }
+            }
 
             if (isUgc)
             {
@@ -586,6 +629,11 @@ namespace DepotDownloader
                 }
             }
 
+            if (infos.Count == 0 && manifestRunResult != null)
+            {
+                throw new ContentDownloaderException(string.Format("Couldn't find any depots to download for app {0}", appId));
+            }
+
             Console.WriteLine();
 
             try
@@ -597,6 +645,9 @@ namespace DepotDownloader
                 Console.WriteLine("App {0} was not completely downloaded.", appId);
                 throw;
             }
+
+            manifestRunResult?.WriteToFile(Config.ManifestJson);
+            manifestRunResult = null;
         }
 
         static async Task<DepotDownloadInfo> GetDepotInfo(uint depotId, uint appId, ulong manifestId, string branch)
@@ -633,16 +684,26 @@ namespace DepotDownloader
             await steam3.RequestDepotKey(depotId, appId);
             if (!steam3.DepotKeys.TryGetValue(depotId, out var depotKey))
             {
+                if (manifestRunResult != null &&
+                    (GetSteam3AppSection(appId, EAppInfoSection.Depots)?[depotId.ToString()]["dlcappid"] is not { } dlc || dlc == KeyValue.Invalid))
+                {
+                    throw new ContentDownloaderException(string.Format("No valid depot key for {0}, unable to download.", depotId));
+                }
+
                 Console.WriteLine("No valid depot key for {0}, unable to download.", depotId);
                 return null;
             }
 
-            var uVersion = GetSteam3AppBuildNumber(appId, branch);
-
-            if (!CreateDirectories(depotId, uVersion, out var installDir))
+            string installDir = null;
+            if (manifestRunResult == null)
             {
-                Console.WriteLine("Error: Unable to create install directories!");
-                return null;
+                var uVersion = GetSteam3AppBuildNumber(appId, branch);
+
+                if (!CreateDirectories(depotId, uVersion, out installDir))
+                {
+                    Console.WriteLine("Error: Unable to create install directories!");
+                    return null;
+                }
             }
 
             // For depots that are proxied through depotfromapp, we still need to resolve the proxy app id, unless the app is freetodownload
@@ -758,14 +819,17 @@ namespace DepotDownloader
 
             DepotManifest oldManifest = null;
             DepotManifest newManifest = null;
-            var configDir = Path.Combine(depot.InstallDir, CONFIG_DIR);
+            var configDir = depot.InstallDir != null ? Path.Combine(depot.InstallDir, CONFIG_DIR) : null;
 
             var lastManifestId = INVALID_MANIFEST_ID;
-            DepotConfigStore.Instance.InstalledManifestIDs.TryGetValue(depot.DepotId, out lastManifestId);
+            if (configDir != null)
+            {
+                DepotConfigStore.Instance.InstalledManifestIDs.TryGetValue(depot.DepotId, out lastManifestId);
 
-            // In case we have an early exit, this will force equiv of verifyall next run.
-            DepotConfigStore.Instance.InstalledManifestIDs[depot.DepotId] = INVALID_MANIFEST_ID;
-            DepotConfigStore.Save();
+                // In case we have an early exit, this will force equiv of verifyall next run.
+                DepotConfigStore.Instance.InstalledManifestIDs[depot.DepotId] = INVALID_MANIFEST_ID;
+                DepotConfigStore.Save();
+            }
 
             if (lastManifestId != INVALID_MANIFEST_ID)
             {
@@ -781,7 +845,7 @@ namespace DepotDownloader
             }
             else
             {
-                newManifest = Util.LoadManifestFromFile(configDir, depot.DepotId, depot.ManifestId, true);
+                newManifest = configDir != null ? Util.LoadManifestFromFile(configDir, depot.DepotId, depot.ManifestId, true) : null;
 
                 if (newManifest != null)
                 {
@@ -900,11 +964,19 @@ namespace DepotDownloader
                     // Throw the cancellation exception if requested so that this task is marked failed
                     cts.Token.ThrowIfCancellationRequested();
 
-                    Util.SaveManifestToFile(configDir, newManifest);
+                    if (configDir != null)
+                    {
+                        Util.SaveManifestToFile(configDir, newManifest);
+                    }
                 }
             }
 
             Console.WriteLine("Manifest {0} ({1})", depot.ManifestId, newManifest.CreationTime);
+            if (manifestRunResult != null)
+            {
+                manifestRunResult.Depots.Add((depot.DepotId, depot.AppId, depot.Branch, depot.ManifestId, newManifest));
+                return null;
+            }
 
             if (Config.DownloadManifestOnly)
             {
