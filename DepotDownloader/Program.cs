@@ -86,6 +86,16 @@ namespace DepotDownloader
 
             ContentDownloader.Config.DownloadManifestOnly = HasParameter(args, "-manifest-only");
 
+            if (HasParameter(args, "-manifest-json"))
+            {
+                ContentDownloader.Config.ManifestJson = GetParameter<string>(args, "-manifest-json");
+                if (string.IsNullOrWhiteSpace(ContentDownloader.Config.ManifestJson) || ContentDownloader.Config.ManifestJson.StartsWith('-'))
+                {
+                    Console.WriteLine("Error: -manifest-json requires a file path.");
+                    return 1;
+                }
+            }
+
             var cellId = GetParameter(args, "-cellid", -1);
             if (cellId == -1)
             {
@@ -168,6 +178,13 @@ namespace DepotDownloader
 
             var pubFile = GetParameter(args, "-pubfile", ContentDownloader.INVALID_MANIFEST_ID);
             var ugcId = GetParameter(args, "-ugc", ContentDownloader.INVALID_MANIFEST_ID);
+            if (!string.IsNullOrEmpty(ContentDownloader.Config.ManifestJson) &&
+                (pubFile != ContentDownloader.INVALID_MANIFEST_ID || ugcId != ContentDownloader.INVALID_MANIFEST_ID))
+            {
+                Console.WriteLine("Error: -manifest-json cannot be used with -pubfile or -ugc.");
+                return 1;
+            }
+
             if (pubFile != ContentDownloader.INVALID_MANIFEST_ID)
             {
                 #region Pubfile Downloading
@@ -515,6 +532,7 @@ namespace DepotDownloader
             Console.WriteLine();
             Console.WriteLine("  -validate                - include checksum verification of files already downloaded");
             Console.WriteLine("  -manifest-only           - downloads a human readable manifest for any depots that would be downloaded.");
+            Console.WriteLine("  -manifest-json <file>    - downloads manifest metadata as JSON to the specified file without downloading depot files.");
             Console.WriteLine("  -cellid <#>              - the overridden CellID of the content server to download from.");
             Console.WriteLine("  -max-downloads <#>       - maximum number of chunks to download concurrently. (default: 8).");
             Console.WriteLine("  -loginid <#>             - a unique 32-bit integer Steam LogonID in decimal, required if running multiple instances of DepotDownloader concurrently.");
